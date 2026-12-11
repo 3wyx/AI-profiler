@@ -1,7 +1,7 @@
 import requests
 from datetime import datetime, timezone, date
 from flask import Blueprint, request, jsonify
-from database import get_connection
+from database import get_connection, USE_POSTGRES
 from auth import roles_required, get_optional_user
 
 activity_bp = Blueprint("activity", __name__, url_prefix="/api/activity")
@@ -11,26 +11,28 @@ EVENT_TYPES = {"visit", "bot_interaction", "ai_request", "schedule_view"}
 
 def init_activity_table():
     conn = get_connection()
-    conn.execute("""
+    pk = "SERIAL PRIMARY KEY" if USE_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS activity_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk},
             user_id INTEGER,
             event_type TEXT NOT NULL,
             country TEXT,
             created_at TEXT NOT NULL
         )
     """)
-    # Добавляем в users дату регистрации, если её ещё нет
-    cols = [r["name"] for r in conn.execute("PRAGMA table_info(users)")]
-    if "created_at" not in cols:
-        conn.execute("ALTER TABLE users ADD COLUMN created_at TEXT")
+    if USE_POSTGRES:
+        conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TEXT")
+    else:
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(users)")]
+        if "created_at" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN created_at TEXT")
     conn.commit()
     conn.close()
 
 
 def get_country():
     """Определяем страну по IP."""
-    # Если сайт за Cloudflare, страна уже в заголовке
     country = request.headers.get("CF-IPCountry")
     if country:
         return country
@@ -63,7 +65,6 @@ def record_event(event_type, user_id=None):
         conn.commit()
         conn.close()
     except Exception as e:
-        # статистика не должна ломать основную работу сайта
         print(f"Не удалось записать событие: {e}")
 
 
@@ -73,7 +74,6 @@ def track():
     event_type = data.get("event_type")
     if event_type not in EVENT_TYPES:
         return jsonify({"error": "unknown event_type"}), 400
-    # user_id берём из токена, а не из тела запроса, чтобы его нельзя было подделать
     user = get_optional_user()
     record_event(event_type, user["id"] if user else None)
     return jsonify({"ok": True}), 201
@@ -82,7 +82,6 @@ def track():
 @activity_bp.route("/stats", methods=["GET"])
 @roles_required("admin")
 def stats():
-    # ?from=2026-11-01&to=2026-11-07 (доступ только для админа, проверяется по токену)
     conn = get_connection()
 
     today = date.today().isoformat()
@@ -100,21 +99,20 @@ def stats():
     total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
 
     new_users = conn.execute(
-        "SELECT COUNT(*) FROM users WHERE date(created_at) BETWEEN ? AND ?",
+        "SELECT COUNT(*) FROM users WHERE substr(created_at, 1, 10) BETWEEN ? AND ?",
         (date_from, date_to),
     ).fetchone()[0]
 
     active_users = conn.execute(
         "SELECT COUNT(DISTINCT user_id) FROM activity_events "
-        "WHERE user_id IS NOT NULL AND date(created_at) BETWEEN ? AND ?",
+        "WHERE user_id IS NOT NULL AND substr(created_at, 1, 10) BETWEEN ? AND ?",
         (date_from, date_to),
     ).fetchone()[0]
 
-    # сумма «уникальных пользователей за каждый день» / число дней
     daily = conn.execute(
         "SELECT COUNT(DISTINCT user_id) AS c FROM activity_events "
-        "WHERE user_id IS NOT NULL AND date(created_at) BETWEEN ? AND ? "
-        "GROUP BY date(created_at)",
+        "WHERE user_id IS NOT NULL AND substr(created_at, 1, 10) BETWEEN ? AND ? "
+        "GROUP BY substr(created_at, 1, 10)",
         (date_from, date_to),
     ).fetchall()
     avg_active_per_day = round(sum(r["c"] for r in daily) / days, 2)
@@ -122,7 +120,7 @@ def stats():
     by_type = {t: 0 for t in EVENT_TYPES}
     for r in conn.execute(
         "SELECT event_type, COUNT(*) AS c FROM activity_events "
-        "WHERE date(created_at) BETWEEN ? AND ? GROUP BY event_type",
+        "WHERE substr(created_at, 1, 10) BETWEEN ? AND ? GROUP BY event_type",
         (date_from, date_to),
     ):
         by_type[r["event_type"]] = r["c"]
@@ -131,7 +129,7 @@ def stats():
         r["country"]: r["c"]
         for r in conn.execute(
             "SELECT COALESCE(country,'Unknown') AS country, COUNT(*) AS c "
-            "FROM activity_events WHERE date(created_at) BETWEEN ? AND ? "
+            "FROM activity_events WHERE substr(created_at, 1, 10) BETWEEN ? AND ? "
             "GROUP BY country ORDER BY c DESC",
             (date_from, date_to),
         )

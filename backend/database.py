@@ -1,20 +1,176 @@
+import os
+import json
+import secrets
 import sqlite3
+from datetime import datetime, date
 from werkzeug.security import generate_password_hash, check_password_hash
 
-DB_FILE = "profiler.db"
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+try:
+    import psycopg
+except ImportError:
+    psycopg = None
+
+DB_FILE = os.getenv("DB_FILE", "profiler.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
+
+USE_POSTGRES = bool(DATABASE_URL)
+
+if psycopg is not None:
+    DB_INTEGRITY_ERROR = (sqlite3.IntegrityError, psycopg.IntegrityError)
+else:
+    DB_INTEGRITY_ERROR = (sqlite3.IntegrityError,)
+
+
+class HybridRow(dict):
+    """Строка результата, поддерживающая и row['col'], и row[0], и dict(row)."""
+    def __init__(self, columns, values):
+        formatted = [
+            v.strftime("%Y-%m-%d %H:%M:%S") if isinstance(v, datetime)
+            else (v.isoformat() if isinstance(v, date) else v)
+            for v in values
+        ]
+        super().__init__(zip(columns, formatted))
+        self._values = tuple(formatted)
+
+    def __getitem__(self, key):
+        if isinstance(key, (int, slice)):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+def _hybrid_row_factory(cursor):
+    if cursor.description is None:
+        return lambda values: values
+    columns = [desc.name for desc in cursor.description]
+    return lambda values: HybridRow(columns, values)
+
+
+def _adapt_sql(sql: str) -> str:
+    """Заменяет плейсхолдеры ? на %s вне строковых литералов SQL."""
+    out = []
+    in_single = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_single and i + 1 < n and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == "?" and not in_single:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class PgCursorWrapper:
+    def __init__(self, cur):
+        self._cur = cur
+        self.lastrowid = None
+
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+
+    @property
+    def description(self):
+        return self._cur.description
+
+    def execute(self, sql, params=()):
+        adapted = _adapt_sql(sql)
+        stripped = adapted.strip().rstrip(";")
+        upper = stripped.upper()
+        is_insert = upper.startswith("INSERT INTO") and "RETURNING" not in upper
+        if is_insert:
+            adapted = stripped + " RETURNING id"
+
+        self._cur.execute(adapted, tuple(params) if params is not None else ())
+        if is_insert and self._cur.description:
+            row = self._cur.fetchone()
+            self.lastrowid = row["id"] if row else None
+        else:
+            self.lastrowid = None
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    def __iter__(self):
+        return iter(self._cur)
+
+
+class PgConnectionWrapper:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def cursor(self):
+        return PgCursorWrapper(self._conn.cursor())
+
+    def execute(self, sql, params=()):
+        cur = self.cursor()
+        cur.execute(sql, params)
+        return cur
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
 
 def get_connection():
+    if USE_POSTGRES:
+        if psycopg is None:
+            raise RuntimeError("Пакет psycopg не установлен. Установите psycopg[binary].")
+        conn = psycopg.connect(
+            DATABASE_URL,
+            row_factory=_hybrid_row_factory,
+            connect_timeout=10,
+        )
+        return PgConnectionWrapper(conn)
+
     conn = sqlite3.connect(DB_FILE)
     conn.row_factory = sqlite3.Row
     return conn
 
+
+def _safe_add_column(cur, conn, table, col, coltype):
+    if USE_POSTGRES:
+        cur.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {coltype}")
+    else:
+        try:
+            cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {coltype}")
+        except Exception:
+            pass
+
+
 def init_db():
     conn = get_connection()
     cur = conn.cursor()
+    pk = "SERIAL PRIMARY KEY" if USE_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
 
-    cur.execute("""
+    cur.execute(f"""
         CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk},
             name TEXT NOT NULL,
             login TEXT UNIQUE NOT NULL,
             password TEXT NOT NULL,
@@ -25,22 +181,21 @@ def init_db():
             email TEXT,
             group_number TEXT,
             group_name TEXT,
-            course_year TEXT
+            course_year TEXT,
+            created_at TEXT
         )
     """)
 
     for col, coltype in [
         ("first_name", "TEXT"), ("last_name", "TEXT"), ("middle_name", "TEXT"),
-        ("email", "TEXT"), ("group_number", "TEXT"), ("group_name", "TEXT"), ("course_year", "TEXT"),
+        ("email", "TEXT"), ("group_number", "TEXT"), ("group_name", "TEXT"),
+        ("course_year", "TEXT"), ("created_at", "TEXT"),
     ]:
-        try:
-            cur.execute(f"ALTER TABLE users ADD COLUMN {col} {coltype}")
-        except Exception:
-            pass
+        _safe_add_column(cur, conn, "users", col, coltype)
 
-    cur.execute("""
+    cur.execute(f"""
         CREATE TABLE IF NOT EXISTS results (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk},
             user_id INTEGER NOT NULL,
             algo INTEGER,
             coding INTEGER,
@@ -61,14 +216,11 @@ def init_db():
         ("recommendations", "TEXT"), ("questions_snapshot", "TEXT"),
         ("answered_questions", "TEXT"), ("time_taken", "TEXT"), ("created_at", "TIMESTAMP"),
     ]:
-        try:
-            cur.execute(f"ALTER TABLE results ADD COLUMN {col} {coltype}")
-        except Exception:
-            pass
+        _safe_add_column(cur, conn, "results", col, coltype)
 
-    cur.execute("""
+    cur.execute(f"""
         CREATE TABLE IF NOT EXISTS portfolio (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk},
             user_id INTEGER NOT NULL,
             type TEXT NOT NULL,
             title TEXT NOT NULL,
@@ -85,18 +237,16 @@ def init_db():
     for col, coltype in [
         ("link", "TEXT"), ("file_path", "TEXT"), ("file_name", "TEXT"), ("file_data", "TEXT"),
     ]:
-        try:
-            cur.execute(f"ALTER TABLE portfolio ADD COLUMN {col} {coltype}")
-        except Exception:
-            pass
+        _safe_add_column(cur, conn, "portfolio", col, coltype)
 
-    cur.execute("""
+    cur.execute(f"""
         CREATE TABLE IF NOT EXISTS support_tickets (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk},
             user_id INTEGER NOT NULL,
             subject TEXT NOT NULL,
             message TEXT NOT NULL,
             status TEXT DEFAULT 'open',
+            admin_reply TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users(id)
         )
@@ -107,14 +257,11 @@ def init_db():
         ("status", "TEXT"), ("created_at", "TIMESTAMP"),
         ("admin_reply", "TEXT"),
     ]:
-        try:
-            cur.execute(f"ALTER TABLE support_tickets ADD COLUMN {col} {coltype}")
-        except Exception:
-            pass
+        _safe_add_column(cur, conn, "support_tickets", col, coltype)
 
-    cur.execute("""
+    cur.execute(f"""
         CREATE TABLE IF NOT EXISTS pinned_teams (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk},
             user_id INTEGER NOT NULL,
             team_data TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -122,14 +269,11 @@ def init_db():
         )
     """)
 
-    try:
-        cur.execute("ALTER TABLE pinned_teams ADD COLUMN team_data TEXT")
-    except Exception:
-        pass
+    _safe_add_column(cur, conn, "pinned_teams", "team_data", "TEXT")
 
-    cur.execute("""
+    cur.execute(f"""
         CREATE TABLE IF NOT EXISTS invite_tokens (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk},
             token TEXT UNIQUE NOT NULL,
             email TEXT NOT NULL,
             role TEXT NOT NULL,
@@ -173,6 +317,7 @@ def create_default_users(cur, conn):
         )
     conn.commit()
 
+
 def find_user(login):
     conn = get_connection()
     cur = conn.cursor()
@@ -181,6 +326,7 @@ def find_user(login):
     conn.close()
     return user
 
+
 def verify_password(login, password):
     user = find_user(login)
     if not user:
@@ -188,6 +334,7 @@ def verify_password(login, password):
     if check_password_hash(user["password"], password):
         return dict(user)
     return None
+
 
 def save_result(user_id, scores, profile, recommendations="",
                 questions_snapshot="", answered_questions="", time_taken=""):
@@ -205,6 +352,7 @@ def save_result(user_id, scores, profile, recommendations="",
     ))
     conn.commit()
     conn.close()
+
 
 def get_all_results():
     conn = get_connection()
@@ -227,6 +375,7 @@ def get_all_results():
     conn.close()
     return rows
 
+
 def get_all_users():
     conn = get_connection()
     cur = conn.cursor()
@@ -234,6 +383,7 @@ def get_all_users():
     rows = [dict(row) for row in cur.fetchall()]
     conn.close()
     return rows
+
 
 def add_user(name, login, password, role,
              first_name=None, last_name=None, middle_name=None,
@@ -253,9 +403,11 @@ def add_user(name, login, password, role,
         conn.commit()
         conn.close()
         return True
-    except sqlite3.IntegrityError:
+    except DB_INTEGRITY_ERROR:
+        conn.rollback()
         conn.close()
         return False
+
 
 # ПОРТФОЛИО
 
@@ -272,6 +424,7 @@ def add_portfolio_item(user_id, type_, title, description, link=None,
     conn.close()
     return item_id
 
+
 def get_portfolio(user_id):
     conn = get_connection()
     cur = conn.cursor()
@@ -283,6 +436,7 @@ def get_portfolio(user_id):
     conn.close()
     return rows
 
+
 def get_portfolio_file(item_id):
     conn = get_connection()
     cur = conn.cursor()
@@ -290,6 +444,7 @@ def get_portfolio_file(item_id):
     row = cur.fetchone()
     conn.close()
     return dict(row) if row else None
+
 
 def delete_portfolio_item(item_id, user_id):
     conn = get_connection()
@@ -305,6 +460,7 @@ def delete_portfolio_item(item_id, user_id):
     conn.close()
     return True, file_path
 
+
 # ПОДДЕРЖКА
 
 def add_support_request(user_id, subject, message):
@@ -318,6 +474,7 @@ def add_support_request(user_id, subject, message):
     conn.commit()
     conn.close()
     return req_id
+
 
 def get_all_support_requests():
     conn = get_connection()
@@ -333,6 +490,7 @@ def get_all_support_requests():
     conn.close()
     return rows
 
+
 def get_ticket_with_user_email(ticket_id):
     conn = get_connection()
     cur = conn.cursor()
@@ -346,6 +504,7 @@ def get_ticket_with_user_email(ticket_id):
     conn.close()
     return dict(row) if row else None
 
+
 def update_support_status(request_id, status, admin_reply=""):
     conn = get_connection()
     cur = conn.cursor()
@@ -355,6 +514,7 @@ def update_support_status(request_id, status, admin_reply=""):
     conn.commit()
     conn.close()
     return changed > 0
+
 
 def update_user_credentials(user_id, new_login=None, new_password=None):
     conn = get_connection()
@@ -368,10 +528,12 @@ def update_user_credentials(user_id, new_login=None, new_password=None):
         conn.commit()
         conn.close()
         return True
-    except sqlite3.IntegrityError:
+    except DB_INTEGRITY_ERROR:
+        conn.rollback()
         conn.close()
         return False
-    
+
+
 def change_password(user_id, new_password):
     conn = get_connection()
     cur = conn.cursor()
@@ -380,10 +542,10 @@ def change_password(user_id, new_password):
     conn.commit()
     conn.close()
 
+
 # ЗАКРЕПЛЕННЫЕ КОМАНДЫ
 
 def add_pinned_team(user_id, team_data):
-    import json
     conn = get_connection()
     cur = conn.cursor()
     team_json = json.dumps(team_data, ensure_ascii=False)
@@ -396,8 +558,8 @@ def add_pinned_team(user_id, team_data):
     conn.close()
     return team_id
 
+
 def get_pinned_teams(user_id):
-    import json
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("""
@@ -417,6 +579,7 @@ def get_pinned_teams(user_id):
     conn.close()
     return rows
 
+
 def delete_pinned_team(team_id, user_id):
     conn = get_connection()
     cur = conn.cursor()
@@ -426,9 +589,8 @@ def delete_pinned_team(team_id, user_id):
     conn.close()
     return changed > 0
 
-# ТОКЕН ИНВАЙТ ДЛЯ ПРЕПОДАВАТЕЛЕЙ
 
-import secrets
+# ТОКЕН ИНВАЙТ ДЛЯ ПРЕПОДАВАТЕЛЕЙ
 
 def create_invite_token(email, role="teacher"):
     conn = get_connection()
@@ -442,6 +604,7 @@ def create_invite_token(email, role="teacher"):
     conn.close()
     return token
 
+
 def verify_invite_token(token, email):
     conn = get_connection()
     cur = conn.cursor()
@@ -453,12 +616,14 @@ def verify_invite_token(token, email):
     conn.close()
     return dict(row) if row else None
 
+
 def mark_token_used(token_id):
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("UPDATE invite_tokens SET used = 1 WHERE id = ?", (token_id,))
     conn.commit()
     conn.close()
+
 
 def get_all_invite_tokens():
     conn = get_connection()
