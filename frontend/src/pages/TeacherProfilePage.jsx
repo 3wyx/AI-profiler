@@ -7,7 +7,13 @@ const API = '';
 
 const fetchTeams = (withoutAI = false) => fetch(`${API}/api/teams${withoutAI ? '/no-ai' : ''}`)
   .then(async (response) => {
-    const data = await response.json();
+    const text = await response.text();
+    let data;
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      throw new Error(response.ok ? 'Некорректный ответ сервера' : `Ошибка сервера (${response.status})`);
+    }
     if (!response.ok || data.error) throw new Error(data.error || 'Не удалось загрузить команды');
     return data.teams || [];
   });

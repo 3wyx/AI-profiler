@@ -1,15 +1,57 @@
 import os
 import json
-import requests
-from openai import OpenAI
+from openai import OpenAI, BadRequestError
 from dotenv import load_dotenv
 
 load_dotenv()
 
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-4.1-mini")
+
 client = OpenAI(
     api_key=os.environ["OPENROUTER_API_KEY"],
-    base_url="https://openrouter.ai/api/v1"
+    base_url="https://openrouter.ai/api/v1",
+    timeout=45.0,
 )
+
+
+def _chat_completion(prompt, *, max_tokens, temperature):
+    """Выполняет запрос к OpenRouter с отключённым reasoning, чтобы бюджет токенов не сгорал до ответа."""
+    kwargs = dict(
+        model=OPENROUTER_MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=max_tokens,
+        temperature=temperature,
+    )
+    try:
+        response = client.chat.completions.create(
+            **kwargs,
+            extra_body={"reasoning": {"effort": "none"}},
+        )
+    except BadRequestError as e:
+        if "reasoning" not in str(e).lower():
+            raise
+        response = client.chat.completions.create(**kwargs)
+
+    text = (response.choices[0].message.content or "").strip()
+    if not text:
+        finish_reason = response.choices[0].finish_reason
+        raise RuntimeError(
+            f"ИИ вернул пустой ответ (модель: {response.model}, причина: {finish_reason})"
+        )
+    return text
+
+
+def _parse_json_response(text):
+    """Извлекает JSON из ответа модели, убирая Markdown-обёртку и лишний текст."""
+    cleaned = text.replace("```json", "").replace("```", "").strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(cleaned[start : end + 1])
+        raise
     
 
 
@@ -64,71 +106,126 @@ def get_ai_recommendations(name, scores, profile, time_spent=None):
 Пиши дружелюбно, как наставник. Ровно 150-200 слов — не больше и не меньше. Обязательно заверши мысль до конца. Не используй markdown, решётки, звёздочки — только обычный текст.
 """
 
-    response = client.chat.completions.create(
-        model="openrouter/auto",
-        messages=[
-            {"role": "user", "content": prompt}
-        ],
-        max_tokens=2000,
-        temperature=0.7
-    )
-
-    return response.choices[0].message.content
+    return _chat_completion(prompt, max_tokens=2000, temperature=0.7)
 
 def get_teams(students):
+    if not students:
+        return []
+
+    by_id = {idx: s for idx, s in enumerate(students, start=1)}
+
     students_text = "\n".join([
-        f"- {r['name']} (профиль: {r['profile']}, алго: {r['algo']}%, кодинг: {r['coding']}%, дизайн: {r['design']}%, бизнес: {r['entrepreneur']}%, команда: {r['teamwork']}%)"
-        for r in students
+        f"{idx}. {r['name']} | профиль: {r['profile']} | алго: {r['algo']}%, кодинг: {r['coding']}%, дизайн: {r['design']}%, бизнес: {r['entrepreneur']}%, команда: {r['teamwork']}%"
+        for idx, r in by_id.items()
     ])
 
     prompt = f"""
-Ты — HR-специалист. Распредели студентов на сбалансированные команды по 4-5 человек для хакатона.
+Ты — HR-специалист. Распредели ВСЕХ студентов ({len(students)} чел.) на сбалансированные команды по 4-5 человек для хакатона.
 
 Студенты и их компетенции:
 {students_text}
 
 Правила:
-1. Каждая команда сбалансирована — разные профили в одной команде
-2. В каждой команде желательно иметь разработчика, аналитика, и человека с сильной командной работой
-3. Размер команды: 4-5 человек
+1. Каждый студент должен попасть ровно в одну команду (используй его числовой id из списка). НЕ дублируй студентов между командами.
+2. Команды могут быть размером 4 или 5 человек, чтобы сумма участников точно равнялась {len(students)}.
+3. Каждая команда сбалансирована — разные профили в одной команде.
+4. В каждой команде желательно иметь разработчика, аналитика и человека с сильной командной работой.
+5. В поле description пиши понятным русским языком без числовых id студентов.
 
-Верни ТОЛЬКО валидный JSON без лишнего текста в таком формате:
+Верни ТОЛЬКО валидный JSON без лишнего текста:
 {{
   "teams": [
     {{
       "members": [
-        {{"name": "Имя Студента", "profile": "профиль", "algo": 75, "coding": 80, "design": 60, "entrepreneur": 70, "teamwork": 85, "role": "роль в команде"}},
-        {{"name": "Имя Студента 2", "profile": "профиль", "algo": 70, "coding": 75, "design": 80, "entrepreneur": 65, "teamwork": 80, "role": "роль в команде"}}
+        {{"id": 1, "role": "роль в команде"}}
       ],
-      "description": "Обоснование почему эта команда хорошо сбалансирована"
+      "description": "Краткое обоснование на русском, почему эта команда сбалансирована"
     }}
   ]
 }}
-
-Пиши на русском языке в описании. Только JSON, никакого лишнего текста.
 """
 
-    response = client.chat.completions.create(
-        model="openrouter/auto",
-        messages=[{"role": "user", "content": prompt}],
-        max_tokens=2500,
-        temperature=0.7
-    )
-
-    text = response.choices[0].message.content
-    if not text:
-        print(f"Ошибка: ИИ вернул пустой ответ. Response: {response}")
-        return []
-
-    text = text.replace("```json", "").replace("```", "").strip()
+    max_tokens = max(3500, len(students) * 80)
+    text = _chat_completion(prompt, max_tokens=max_tokens, temperature=0.5)
 
     try:
-        result = json.loads(text)
-        return result["teams"]
+        result = _parse_json_response(text)
     except Exception as e:
-        print(f"Ошибка парсинга команд: {e}")
-        print(f"Текст: {text[:500]}")
-        return []
+        print(f"Ошибка парсинга команд: {e}\nТекст: {text[:500]}")
+        raise RuntimeError("Не удалось разобрать ответ ИИ при формировании команд") from e
+
+    raw_teams = result.get("teams")
+    if not isinstance(raw_teams, list) or not raw_teams:
+        raise RuntimeError("ИИ вернул некорректный список команд")
+
+    id_by_name = {s["name"].strip().lower(): idx for idx, s in by_id.items() if s.get("name")}
+    seen_ids = set()
+    teams = []
+    for raw_team in raw_teams:
+        members = []
+        for m in raw_team.get("members") or []:
+            if not isinstance(m, dict):
+                continue
+            sid = None
+            raw_id = m.get("id")
+            if raw_id is not None:
+                try:
+                    candidate = int(raw_id)
+                    if candidate in by_id:
+                        sid = candidate
+                except (TypeError, ValueError):
+                    sid = None
+            if sid is None and m.get("name"):
+                sid = id_by_name.get(str(m["name"]).strip().lower())
+            if sid is None or sid in seen_ids:
+                continue
+
+            seen_ids.add(sid)
+            student = by_id[sid]
+            members.append({
+                "name": student.get("name"),
+                "profile": student.get("profile"),
+                "algo": student.get("algo"),
+                "coding": student.get("coding"),
+                "design": student.get("design"),
+                "entrepreneur": student.get("entrepreneur"),
+                "teamwork": student.get("teamwork"),
+                "role": m.get("role") or student.get("profile"),
+            })
+        if members:
+            teams.append({
+                "members": members,
+                "description": raw_team.get("description", ""),
+            })
+
+    if not teams:
+        raise RuntimeError("ИИ не вернул ни одного корректного участника команд")
+
+    # Если модель кого-то пропустила, добавляем в самые маленькие команды.
+    for sid, student in by_id.items():
+        if sid not in seen_ids:
+            smallest = min(teams, key=lambda t: len(t["members"]))
+            smallest["members"].append({
+                "name": student.get("name"),
+                "profile": student.get("profile"),
+                "algo": student.get("algo"),
+                "coding": student.get("coding"),
+                "design": student.get("design"),
+                "entrepreneur": student.get("entrepreneur"),
+                "teamwork": student.get("teamwork"),
+                "role": student.get("profile"),
+            })
+
+    # Если после дедупликации остались слишком маленькие команды, выравниваем за счёт команд > 4 чел.
+    if len(students) >= 4:
+        while True:
+            smallest = min(teams, key=lambda t: len(t["members"]))
+            largest = max(teams, key=lambda t: len(t["members"]))
+            if len(smallest["members"]) >= 4 or len(largest["members"]) <= 4:
+                break
+            smallest["members"].append(largest["members"].pop())
+
+    return teams
 
 def generate_questions():
     prompt = """
@@ -165,28 +262,16 @@ def generate_questions():
 - Только JSON, никакого лишнего текста
 """
 
-    response = client.chat.completions.create(
-        model="openrouter/auto",
-        messages=[{"role": "user", "content": prompt}],
-        max_tokens=6000,
-        temperature=0.9
-    )
-
-    import json
-    text = response.choices[0].message.content
-    # Удаляем Markdown-обертку вокруг JSON.
+    text = _chat_completion(prompt, max_tokens=6000, temperature=0.9)
     print("=== ОТВЕТ МОДЕЛИ ===")
     print(text[:500])
     print("===================")
-    text = text.replace("```json", "").replace("```", "").strip()
-    # Восстанавливаем обрезанный JSON.
     try:
-        return json.loads(text)
-    except:
-        # Закрываем незавершенные массивы и объекты.
-        text = text.rstrip()
-        if not text.endswith('}'):
-            text += ']}' * text.count('[') - text.count(']')
-        
-        text += '}' * text.count('{') - text.count('}')
-    return json.loads(text)
+        return _parse_json_response(text)
+    except json.JSONDecodeError:
+        # Восстанавливаем обрезанный JSON, закрывая незавершённые массивы и объекты.
+        cleaned = text.replace("```json", "").replace("```", "").strip().rstrip()
+        if not cleaned.endswith("}"):
+            cleaned += "]}" * max(0, cleaned.count("[") - cleaned.count("]"))
+        cleaned += "}" * max(0, cleaned.count("{") - cleaned.count("}"))
+        return json.loads(cleaned)
