@@ -61,6 +61,10 @@ def allowed_file(filename):
 def index():
     return send_from_directory(app.static_folder, "index.html")
 
+@app.route("/api/health")
+def health():
+    return jsonify({"status": "ok"}), 200
+
 # ВОПРОСЫ
 
 BANK_FILE = "questions_bank.json"
